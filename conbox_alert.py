@@ -370,7 +370,7 @@ def replay(m5, tick, tf_min=TF_MIN):
                     k = "U" if r["brk"] == 1 else "D" if r["brk"] == -1 else "B"
                     events.append(dict(kind=k, end=end[i], key=f"{k}|{r['firstT']}|{t[i]}", box=snap,
                                        trend=trend, close=close))
-    LAST.update(recs=recs, C=C, t=t, end=end, tr=(trend if n else None))   # final state (status / live edits)
+    LAST.update(recs=recs, C=C, t=t, end=end, tr=(trend if n else None), allsw=allsw)   # final state
     return events
 
 
@@ -565,6 +565,92 @@ def swing_png(title, rows):
     fig.savefig(buf, format="png")
     plt.close(fig)
     return buf.getvalue()
+
+
+SW30_ON = os.getenv("SWING_CHART_30M", "1") == "1"   # swing chart (previous day | today) every 30 min
+
+
+def swing_day_png(title, rows, days, today):
+    """All swings of the previous trading day + today, labelled HH / HL / LH / LL, one dashed line between the days."""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print("chart: matplotlib missing", e)
+        return None
+    col = {"HH": "#2E7D32", "HL": "#2E7D32", "LH": "#C62828", "LL": "#C62828"}
+    x = list(range(len(rows)))
+    y = [v for _, v, _ in rows]
+    dts = [pd.Timestamp(t, unit="ms", tz=IST).date() for t, _, _ in rows]
+    fig, ax = plt.subplots(figsize=(7.5, 3.4), dpi=150)
+    ax.plot(x, y, color="#2962FF", lw=1.6, zorder=1)
+    for i, (t, v, tag) in enumerate(rows):
+        c = col.get(tag, "#555555")
+        high = tag in ("HH", "LH")
+        ax.scatter(i, v, color=c, s=18, zorder=3)
+        ax.annotate(tag, (i, v), textcoords="offset points", xytext=(0, 6 if high else -12), ha="center",
+                    fontsize=7, color=c, fontweight="bold")
+    top = max(y) + (max(y) - min(y)) * 0.12 if len(y) > 1 else y[0]
+    for d in days:
+        idx = [i for i, dd in enumerate(dts) if dd == d]
+        if not idx:
+            continue
+        lab = (f"Today {d:%d %b}" if d == today else f"{d:%d %b}")
+        ax.text((idx[0] + idx[-1]) / 2, top, lab, ha="center", fontsize=8, color="#555555")
+        if idx[0] > 0:
+            ax.axvline(idx[0] - 0.5, color="#555555", lw=1.2, ls="--")
+    ax.set_xticks([])
+    ax.tick_params(axis="y", labelsize=7)
+    ax.grid(alpha=0.25)
+    ax.margins(y=0.2)
+    ax.set_title(title, fontsize=10, loc="left")
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def swing30(name, m5, state, now, send_photo=None):
+    """Every 30 min (on :00 / :30): picture of all 5m swings of the previous trading day + today. Kept in chat."""
+    sp = send_photo or SEND_PHOTO
+    if not (SW30_ON and sp):
+        return 0
+    now = pd.Timestamp(now)
+    slot = now.floor("30min")
+    if now < now.normalize() + pd.Timedelta(hours=SESS_START[0], minutes=SESS_START[1] + 15):
+        return 0
+    key = f"{name}|SW30|{slot:%Y-%m-%d %H:%M}"
+    if key in state:
+        return 0
+    closed = m5[[(_ms(x) + TF_MIN * 60000) <= _ms(now) for x in m5.index]]
+    if len(closed) < 10:
+        return 0
+    saved = dict(LAST)
+    try:
+        replay(closed, TICK.get(name, 0.05))
+        allsw = list(LAST.get("allsw") or [])
+        tr = (LAST.get("tr") or {}).get("st", 0)
+    finally:
+        LAST.clear()
+        LAST.update(saved)
+    days = sorted({x.date() for x in closed.index})[-2:]
+    rows = [r for r in allsw if pd.Timestamp(r[0], unit="ms", tz=IST).date() in days]
+    if len(rows) < 2:
+        return 0
+    title = f"{name} 5m swings · {slot:%H:%M} · {_tr_word(tr)}"
+    png = swing_day_png(title, rows, days, now.date())
+    if not png:
+        return 0
+    mid = sp(png, f"📊 <b>{title}</b>")
+    if mid:
+        state[key] = now.isoformat()
+        return 1
+    return 0
 
 
 def _chain_rows(ev):
@@ -904,4 +990,8 @@ def run(name, m5, state, now, send, edit=None):
     print(f"{name} 5m con box / HL-LH: {sum(e['kind'] == 'F' for e in events)} boxes, "
           f"{sum(e['kind'] in ('HL', 'LH') for e in events)} HL/LH chain alerts in history, sent {sent}"
           + (f" | {MTF[name]}" if MTF.get(name) else ""))
+    try:
+        sent += swing30(name, m5, state, now)
+    except Exception as e:
+        print(f"{name} 30-min swing chart error {e}")
     return sent

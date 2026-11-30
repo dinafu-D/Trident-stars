@@ -543,6 +543,12 @@ def main():
             answer(q, c, found, idxinfo, state, now, cache)
         except Exception as e:
             print(f"reply '{q}': {e}")
+    for s_ in active:                                     # swing chart every 30 min (previous day | today)
+        if s_ in fdat:
+            try:
+                sent += CB.swing30(s_, fdat[s_], state, now)
+            except Exception as e:
+                print(f"{s_} 30-min swing chart: {e}")
     T.save_state(state)
     print(f"commodity: sent {sent} alert(s)")
     return 0

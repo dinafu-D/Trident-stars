@@ -567,11 +567,37 @@ def swing_png(title, rows):
     return buf.getvalue()
 
 
-SW30_ON = os.getenv("SWING_CHART_30M", "1") == "1"   # swing chart (previous day | today) every 30 min
+SW30_ON = os.getenv("SWING_CHART_30M", "1") == "1"   # 5m swing chart every 30 min (previous day | today)
+SW15_ON = os.getenv("SWING_CHART_15M", "1") == "1"   # 15m swing chart every hour
+DELETE_MSG = None      # set by the bot script: DELETE_MSG(message_id) — the previous chart is deleted
+LABEL_HOURS = 2        # HH / HL / LH / LL text only on the swings of the last 2 hours
+EOB_HEX = {("bull", False, False): "#43A047", ("bull", True, False): "#1B5E20",
+           ("bear", False, False): "#E53935", ("bear", True, False): "#B71C1C",
+           ("bull", False, True): "#1E88E5", ("bull", True, True): "#0D47A1",
+           ("bear", False, True): "#8E24AA", ("bear", True, True): "#4A148C"}
 
 
-def swing_day_png(title, rows, days, today):
-    """All swings of the previous trading day + today, labelled HH / HL / LH / LL, one dashed line between the days."""
+def bars(m5, now, minutes):
+    """Closed N-minute candles from 5m, aligned to the session start (09:15 NSE / 09:00 MCX)."""
+    if minutes == TF_MIN:
+        return m5[[(_ms(x) + TF_MIN * 60000) <= _ms(now) for x in m5.index]]
+    df = m5[[(_ms(x) + TF_MIN * 60000) <= _ms(now) for x in m5.index]]
+    step = pd.Timedelta(minutes=minutes)
+    starts = []
+    for x in df.index:
+        base = x.normalize() + pd.Timedelta(hours=SESS_START[0], minutes=SESS_START[1])
+        starts.append(base + step * int((x - base) // step))
+    g = df.groupby(starts)
+    b = pd.DataFrame({"Open": g["Open"].first() if "Open" in df else g["Close"].first(),
+                      "High": g["High"].max(), "Low": g["Low"].min(), "Close": g["Close"].last()})
+    ends = [min(x + step, x.normalize() + pd.Timedelta(hours=SESS_END[0], minutes=SESS_END[1])) for x in b.index]
+    return b[[e <= pd.Timestamp(now) for e in ends]]
+
+
+def swing_day_png(title, rows, days, today, label_from, eobs):
+    """Swings of the previous trading day + today, one dashed line between the days.
+    HH / HL / LH / LL text only from label_from (last 2 hours); older swings are plain points.
+    EOB = arrow on its swing point (▼ bear above, ▲ bull below) in the EOB colour."""
     try:
         import io
         import matplotlib
@@ -583,28 +609,39 @@ def swing_day_png(title, rows, days, today):
     col = {"HH": "#2E7D32", "HL": "#2E7D32", "LH": "#C62828", "LL": "#C62828"}
     x = list(range(len(rows)))
     y = [v for _, v, _ in rows]
+    rg = (max(y) - min(y)) or 1
     dts = [pd.Timestamp(t, unit="ms", tz=IST).date() for t, _, _ in rows]
-    fig, ax = plt.subplots(figsize=(7.5, 3.4), dpi=150)
-    ax.plot(x, y, color="#2962FF", lw=1.6, zorder=1)
+    pos = {(t, round(v, 4)): i for i, (t, v, _) in enumerate(rows)}
+    fig, ax = plt.subplots(figsize=(7.5, 3.6), dpi=150)
+    ax.plot(x, y, color="#2962FF", lw=1.5, zorder=1)
     for i, (t, v, tag) in enumerate(rows):
         c = col.get(tag, "#555555")
-        high = tag in ("HH", "LH")
-        ax.scatter(i, v, color=c, s=18, zorder=3)
-        ax.annotate(tag, (i, v), textcoords="offset points", xytext=(0, 6 if high else -12), ha="center",
-                    fontsize=7, color=c, fontweight="bold")
-    top = max(y) + (max(y) - min(y)) * 0.12 if len(y) > 1 else y[0]
+        recent = t >= label_from
+        ax.scatter(i, v, color=c if recent else "#90A4AE", s=18 if recent else 10, zorder=3)
+        if recent:
+            high = tag in ("HH", "LH")
+            ax.annotate(tag, (i, v), textcoords="offset points", xytext=(0, 6 if high else -12), ha="center",
+                        fontsize=7, color=c, fontweight="bold")
+    for e in eobs:                                         # EOB arrows on their swing points
+        i = pos.get((e["swT"], round(e["lvl"], 4)))
+        if i is None:
+            continue
+        c = EOB_HEX[("bear" if e["bear"] else "bull", e["hp"], e["swp"])]
+        ax.annotate("▼" if e["bear"] else "▲", (i, y[i]), textcoords="offset points",
+                    xytext=(0, 16 if e["bear"] else -28), ha="center", fontsize=12, color=c, zorder=4)
+    top = max(y) + rg * 0.18
     for d in days:
         idx = [i for i, dd in enumerate(dts) if dd == d]
         if not idx:
             continue
-        lab = (f"Today {d:%d %b}" if d == today else f"{d:%d %b}")
-        ax.text((idx[0] + idx[-1]) / 2, top, lab, ha="center", fontsize=8, color="#555555")
+        ax.text((idx[0] + idx[-1]) / 2, top, f"Today {d:%d %b}" if d == today else f"{d:%d %b}",
+                ha="center", fontsize=8, color="#555555")
         if idx[0] > 0:
             ax.axvline(idx[0] - 0.5, color="#555555", lw=1.2, ls="--")
     ax.set_xticks([])
     ax.tick_params(axis="y", labelsize=7)
     ax.grid(alpha=0.25)
-    ax.margins(y=0.2)
+    ax.margins(y=0.3)
     ax.set_title(title, fontsize=10, loc="left")
     for sp in ax.spines.values():
         sp.set_visible(False)
@@ -615,42 +652,71 @@ def swing_day_png(title, rows, days, today):
     return buf.getvalue()
 
 
-def swing30(name, m5, state, now, send_photo=None):
-    """Every 30 min (on :00 / :30): picture of all 5m swings of the previous trading day + today. Kept in chat."""
+def swing_chart(name, m5, state, now, tf_min, every_min, send_photo=None):
+    """Swing chart of the previous trading day + today on tf_min candles, every every_min minutes.
+    The previous chart of the same kind is deleted (only the latest stays)."""
     sp = send_photo or SEND_PHOTO
-    if not (SW30_ON and sp):
+    if not sp:
         return 0
     now = pd.Timestamp(now)
-    slot = now.floor("30min")
-    if now < now.normalize() + pd.Timedelta(hours=SESS_START[0], minutes=SESS_START[1] + 15):
+    slot = now.floor(f"{every_min}min")
+    if now < now.normalize() + pd.Timedelta(hours=SESS_START[0], minutes=SESS_START[1] + max(15, tf_min * 3)):
         return 0
-    key = f"{name}|SW30|{slot:%Y-%m-%d %H:%M}"
+    key = f"{name}|SW{tf_min}|{slot:%Y-%m-%d %H:%M}"
     if key in state:
         return 0
-    closed = m5[[(_ms(x) + TF_MIN * 60000) <= _ms(now) for x in m5.index]]
-    if len(closed) < 10:
+    closed5 = m5[[(_ms(x) + TF_MIN * 60000) <= _ms(now) for x in m5.index]]
+    if closed5.empty or now - (closed5.index[-1] + pd.Timedelta(minutes=TF_MIN)) > pd.Timedelta(minutes=15):
+        return 0                                      # market closed (no new candle) -> no chart
+    b = bars(m5, now, tf_min)
+    if len(b) < 10:
         return 0
     saved = dict(LAST)
     try:
-        replay(closed, TICK.get(name, 0.05))
+        replay(b, TICK.get(name, 0.05), tf_min=tf_min)
         allsw = list(LAST.get("allsw") or [])
         tr = (LAST.get("tr") or {}).get("st", 0)
     finally:
         LAST.clear()
         LAST.update(saved)
-    days = sorted({x.date() for x in closed.index})[-2:]
+    days = sorted({x.date() for x in b.index})[-2:]
     rows = [r for r in allsw if pd.Timestamp(r[0], unit="ms", tz=IST).date() in days]
     if len(rows) < 2:
         return 0
-    title = f"{name} 5m swings · {slot:%H:%M} · {_tr_word(tr)}"
-    png = swing_day_png(title, rows, days, now.date())
+    eobs = []
+    try:
+        import eob_alert
+        eo, _ = eob_alert.replay(b, TICK.get(name, 0.05), tf_ms=tf_min * 60000)
+        eobs = [e for e in eo if not e["invalid"] and pd.Timestamp(e["swT"], unit="ms", tz=IST).date() in days]
+    except Exception as e:
+        print(f"{name} chart EOB: {e}")
+    title = f"{name} {tf_min}m swings · {slot:%H:%M} · {_tr_word(tr)}"
+    png = swing_day_png(title, rows, days, now.date(), _ms(now) - LABEL_HOURS * 3600000, eobs)
     if not png:
         return 0
     mid = sp(png, f"📊 <b>{title}</b>")
-    if mid:
-        state[key] = now.isoformat()
-        return 1
-    return 0
+    if not mid:
+        return 0
+    state[key] = now.isoformat()
+    lk = f"_swchart_{name}_{tf_min}"
+    old = state.get(lk)
+    if old and DELETE_MSG and old != mid:
+        try:
+            DELETE_MSG(old)
+        except Exception as e:
+            print("chart delete error:", e)
+    state[lk] = mid if isinstance(mid, int) and mid > 0 else None
+    return 1
+
+
+def swing30(name, m5, state, now, send_photo=None):
+    """5m swing chart every 30 min + 15m swing chart every hour (each replaces its previous one)."""
+    n = 0
+    if SW30_ON:
+        n += swing_chart(name, m5, state, now, 5, 30, send_photo)
+    if SW15_ON:
+        n += swing_chart(name, m5, state, now, 15, 60, send_photo)
+    return n
 
 
 def _chain_rows(ev):

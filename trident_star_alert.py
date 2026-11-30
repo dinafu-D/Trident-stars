@@ -486,8 +486,9 @@ def main():
     now = now_ist()
     if conbox_alert:
         conbox_alert.SEND_PHOTO = send_photo           # HL / LH chain + trend change as a chart picture
+        conbox_alert.DELETE_MSG = del_main             # previous 30-min / 1h swing chart is deleted
     force = os.getenv("FORCE", "0") == "1"
-    if not force and (now.weekday() >= 5 or not (dtime(9, 15) <= now.time() <= dtime(15, 45))):
+    if not force and (now.weekday() >= 5 or not (dtime(9, 15) <= now.time() <= dtime(15, 40))):
         print("outside market hours, exit")
         return 0
     state = load_state()

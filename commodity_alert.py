@@ -71,6 +71,7 @@ def send_photo(png, caption=""):
 
 
 CB.SEND_PHOTO = send_photo
+CB.DELETE_MSG = lambda mid: delete(mid)
 
 
 def delete(mid):

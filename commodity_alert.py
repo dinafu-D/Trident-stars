@@ -160,10 +160,11 @@ def fetch5(seg, sid, instrument, now, days):
 
 # ───────────────────────── order + priority ─────────────────────────
 def asset_exp(sym, c):
-    e = [c["fut"][sym]["expiry"]] if sym in c["fut"] else []
+    """The OPTIONS expiry decides (nearest expiry, expiry day). The futures expiry is used only when
+    there are no options for that asset."""
     if sym in c["opt"]:
-        e.append(c["opt"][sym]["expiry"])
-    return min(e) if e else "9999-12-31"
+        return c["opt"][sym]["expiry"]
+    return c["fut"][sym]["expiry"] if sym in c["fut"] else "9999-12-31"
 
 
 def nearest_group(syms, c):
@@ -241,14 +242,16 @@ def dmy(e):
 
 # ───────────────────────── futures ─────────────────────────
 def fut_board(syms, c, fdat, now, state, moved):
-    rows = [f"{'Fut':<11}{'Exp':<6}{'Box':<7}{'Time':<5}{'St':<4}1h"]
+    rows = [f"{'Fut':<11}{'Box':<7}{'Time':<5}{'St':<4}1h"]
     for s in syms:
         st = O.strike_state(fdat[s], now) if s in fdat else None
-        exp = dmy(c["fut"][s]["expiry"]) if s in c["fut"] else "-"
+        # futures expiry shown only when it is the same day as the options expiry
+        same = s in c["fut"] and s in c["opt"] and c["fut"][s]["expiry"] == c["opt"][s]["expiry"]
+        name = f"{s} ⏳" if same and c["fut"][s]["expiry"] == pd.Timestamp(now).strftime("%Y-%m-%d") else s
         if not st:
-            rows.append(f"{s:<11}{exp:<6}—")
+            rows.append(f"{name:<11}—")
             continue
-        rows.append(f"{s:<11}{exp:<6}{st['tag']:<7}{st['dur']:<5}{st['st']:<4}{h1_txt(st['h'])}")
+        rows.append(f"{name:<11}{st['tag']:<7}{st['dur']:<5}{st['st']:<4}{h1_txt(st['h'])}")
     txt = f"📊 <b>COMMODITY FUTURES · {O._upd(now)}</b>\n<pre>" + "\n".join(rows) + "</pre>"
     return O._post_board(state, "_FUT", txt, now, send, edit, delete, moved=moved)
 
@@ -494,7 +497,9 @@ def main():
             continue
         try:
             sf = SOURCE[c["opt"][key]["sym"]]
-            sname = f"{sf} {pd.Timestamp(c['fut'][sf]['expiry']):%d%b}".upper() + " FUT" + (" (MCX)" if key.startswith("NSE ") else "")
+            fe = c["fut"][sf]["expiry"]
+            same = fe == c["opt"][key]["expiry"]                    # futures date shown only if it is also the options expiry
+            sname = (f"{sf} {pd.Timestamp(fe):%d%b} FUT".upper() if same else f"{sf} FUT") + (" (MCX)" if key.startswith("NSE ") else "")
             series(key, c["opt"][key], src, now, state, found, idxinfo, boards, alerts, changed, cache, sname)
         except Exception as e:
             print(f"{key} options: {e}")

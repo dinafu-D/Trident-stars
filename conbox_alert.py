@@ -328,7 +328,7 @@ def replay(m5, tick, tf_min=TF_MIN):
             if trState != 0:
                 last2 = sorted([(lastHt, lastH, "HH" if hT == 1 else "LH"), (lastLt, lastL, "HL" if lT == 1 else "LL")])
                 events.append(dict(kind="TC", end=end[i], key=f"TC|{t[i]}", frm=trState, to=trDir,
-                                   sw=last2, trend=dict(dir=trDir), close=close))
+                                   sw=last2, recent=list(allsw[-10:]), trend=dict(dir=trDir), close=close))
             trState = trDir
         trend["st"] = trState
         if trConf != 0 and trConf != trLastAl:
@@ -511,30 +511,107 @@ def _tr_word(d):
     return "UP" if d == 1 else "DOWN" if d == -1 else "SIDE"
 
 
-def _chain_message(name, ev):
-    """📈 SENSEX 5m · UP · HL ×4 · 11:10  +  table of every swing in the chain"""
-    up = ev["kind"] == "HL"
-    tr = ev.get("st", 0)
-    rows = ev.get("sw") or [(x, v, tag or ("L" if up else "H")) for v, x, tag in ev["chain"]]
-    rows = rows[-16:]
-    when = pd.Timestamp(ev["end"] - TF_MIN * 60000, unit="ms", tz=IST).strftime("%H:%M")
-    head = f"{'📈' if up else '📉'} <b>{name} 5m · {_tr_word(tr)} · {'HL' if up else 'LH'} ×{ev['n']} · {when}</b>"
+SEND_PHOTO = None      # set by the bot script: SEND_PHOTO(png_bytes, caption_html) -> message id (chart pictures)
+CHART_ON = os.getenv("CHAIN_CHART", "1") == "1"
+
+
+def _swing_rows(rows):
+    """numbered table: #  Swing  Time  Price (same numbers as on the chart picture)"""
     last_day = pd.Timestamp(rows[-1][0], unit="ms", tz=IST).date()
 
     def tm(ms):
         x = pd.Timestamp(ms, unit="ms", tz=IST)
         return x.strftime("%H:%M") if x.date() == last_day else x.strftime("%d%b %H:%M")
-    body = [f"{'Swing':<7}{'Time':<12}Price"] + [f"{tag:<7}{tm(x):<12}{_p(v)}" for x, v, tag in rows]
-    return head + "\n<pre>" + "\n".join(body) + "</pre>"
+    return [f"{'#':<4}{'Swing':<7}{'Time':<12}Price"] + \
+           [f"{i + 1:<4}{tag:<7}{tm(x):<12}{_p(v)}" for i, (x, v, tag) in enumerate(rows)]
+
+
+def swing_png(title, rows):
+    """Line chart of the swings, points numbered 1, 2, 3 ... (green HH / HL, red LH / LL). PNG bytes or None."""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as e:
+        print("chart: matplotlib missing", e)
+        return None
+    x = list(range(len(rows)))
+    y = [v for _, v, _ in rows]
+    col = {"HH": "#2E7D32", "HL": "#2E7D32", "LH": "#C62828", "LL": "#C62828"}
+    last_day = pd.Timestamp(rows[-1][0], unit="ms", tz=IST).date()
+    fig, ax = plt.subplots(figsize=(6, 3.2), dpi=150)
+    ax.plot(x, y, color="#2962FF", lw=1.8, zorder=1)
+    for i, (t, v, tag) in enumerate(rows):
+        c = col.get(tag, "#555555")
+        high = tag in ("HH", "LH")
+        ax.scatter(i, v, color=c, s=24, zorder=2)
+        ax.annotate(str(i + 1), (i, v), textcoords="offset points", xytext=(0, 7 if high else -14),
+                    ha="center", fontsize=9, color=c, fontweight="bold")
+    labels = []
+    for t, _, _ in rows:
+        d = pd.Timestamp(t, unit="ms", tz=IST)
+        labels.append(d.strftime("%H:%M") if d.date() == last_day else d.strftime("%d%b\n%H:%M"))
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=45, fontsize=7)
+    ax.tick_params(axis="y", labelsize=7)
+    ax.grid(alpha=0.25)
+    ax.margins(y=0.15)
+    ax.set_title(title, fontsize=10, loc="left")
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def _chain_rows(ev):
+    up = ev["kind"] == "HL"
+    rows = ev.get("sw") or [(x, v, tag or ("L" if up else "H")) for v, x, tag in ev["chain"]]
+    return rows[-16:]
+
+
+def _chain_title(name, ev, html=True):
+    up = ev["kind"] == "HL"
+    when = pd.Timestamp(ev["end"] - TF_MIN * 60000, unit="ms", tz=IST).strftime("%H:%M")
+    t = f"{name} 5m · {_tr_word(ev.get('st', 0))} · {'HL' if up else 'LH'} ×{ev['n']} · {when}"
+    return (f"{'📈' if up else '📉'} <b>{t}</b>") if html else t
+
+
+def _chain_message(name, ev):
+    """📈 SENSEX 5m · UP · HL ×4 · 11:10  +  numbered table of every swing in the chain"""
+    return _chain_title(name, ev) + "\n<pre>" + "\n".join(_swing_rows(_chain_rows(ev))) + "</pre>"
+
+
+def _tc_rows(ev):
+    return ev.get("recent") or ev["sw"]
 
 
 def _tc_message(name, ev):
-    """🔄 SENSEX 5m · TREND CHANGE · 11:30 / DOWN → UP / last high + low"""
+    """🔄 SENSEX 5m · TREND CHANGE · 11:30 / DOWN → UP / recent swings (numbered)"""
     when = pd.Timestamp(ev["end"] - TF_MIN * 60000, unit="ms", tz=IST).strftime("%H:%M")
-    body = [f"{'Swing':<7}{'Time':<7}Price"] + \
-           [f"{tag:<7}{pd.Timestamp(x, unit='ms', tz=IST):%H:%M}  {_p(v)}" for x, v, tag in ev["sw"]]
     return (f"🔄 <b>{name} 5m · TREND CHANGE · {when}</b>\n{_tr_word(ev['frm'])} → {_tr_word(ev['to'])}\n<pre>"
-            + "\n".join(body) + "</pre>")
+            + "\n".join(_swing_rows(_tc_rows(ev))) + "</pre>")
+
+
+def send_chart(name, ev, txt, send):
+    """HL / LH chain and trend change: picture + the table as its caption; text message if that fails."""
+    if CHART_ON and SEND_PHOTO and ev["kind"] in ("HL", "LH", "TC"):
+        if ev["kind"] == "TC":
+            when = pd.Timestamp(ev["end"] - TF_MIN * 60000, unit="ms", tz=IST).strftime("%H:%M")
+            png = swing_png(f"{name} 5m · TREND {_tr_word(ev['frm'])} → {_tr_word(ev['to'])} · {when}", _tc_rows(ev))
+        else:
+            png = swing_png(_chain_title(name, ev, html=False), _chain_rows(ev))
+        if png:
+            try:
+                mid = SEND_PHOTO(png, txt[:1020])
+                if mid:
+                    return mid
+            except Exception as e:
+                print("chart send error:", e)
+    return send(txt)
 
 
 def _targets(lo, hi, side):
@@ -806,7 +883,7 @@ def run(name, m5, state, now, send, edit=None):
             continue
         tag = box_tag(ev["box"], HBOX.get(name, [])) if "box" in ev else "5m"
         txt = message(name, ev, tag)
-        mid = send(txt)
+        mid = send_chart(name, ev, txt, send)
         if mid:
             state[skey] = now.isoformat()
             sent += 1

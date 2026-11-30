@@ -319,6 +319,26 @@ def send(text, reply_to=None, silent=False):
     return _tg_send(TG_TOKEN, TG_CHAT, text, reply_to, silent)
 
 
+def send_photo(png, caption="", silent=False):
+    """Picture + HTML caption on the main bot (TG_TOKEN / TG_CHAT may be pointed at another bot)."""
+    if not TG_TOKEN or not TG_CHAT:
+        print("[no Telegram secrets] would send a picture:\n" + caption)
+        return -1
+    data = {"chat_id": TG_CHAT, "caption": caption, "parse_mode": "HTML"}
+    if silent:
+        data["disable_notification"] = "true"
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto", data=data, timeout=30,
+                          files={"photo": ("chart.png", png, "image/png")})
+    except Exception as e:
+        print("Telegram photo error:", str(e).replace(TG_TOKEN, "***"))
+        return None
+    if not r.ok:
+        print("Telegram photo error:", r.status_code, r.text[:200])
+        return None
+    return r.json()["result"]["message_id"]
+
+
 def _tg_del(token, chat, mid):
     try:
         r = requests.post(f"https://api.telegram.org/bot{token}/deleteMessage", timeout=20,
@@ -464,6 +484,8 @@ def message(name, tf, side, g, formed_at, last_price, live=True):
 # ───────────────────────── MAIN ─────────────────────────
 def main():
     now = now_ist()
+    if conbox_alert:
+        conbox_alert.SEND_PHOTO = send_photo           # HL / LH chain + trend change as a chart picture
     force = os.getenv("FORCE", "0") == "1"
     if not force and (now.weekday() >= 5 or not (dtime(9, 15) <= now.time() <= dtime(15, 45))):
         print("outside market hours, exit")

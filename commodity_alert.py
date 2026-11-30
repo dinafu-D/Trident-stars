@@ -66,6 +66,13 @@ def edit(mid, text):
     return T.edit_msg(mid, text)
 
 
+def send_photo(png, caption=""):
+    return T.send_photo(png, caption, NOW.time() < SOUND_FROM)
+
+
+CB.SEND_PHOTO = send_photo
+
+
 def delete(mid):
     return bool(T.TG_TOKEN and mid and mid > 0 and T._tg_del(T.TG_TOKEN, T.TG_CHAT, mid))
 

@@ -35,6 +35,11 @@ except ImportError:
     options_alert = None
 
 try:
+    import preopen_card
+except Exception as _e:
+    preopen_card = None
+    print(f"pre-open card module not loaded: {_e}")
+try:
     import eob_alert            # 1h EOB alerts (normal / dark / sweep colours)
 except ImportError:
     eob_alert = None
@@ -488,6 +493,24 @@ def main():
         conbox_alert.SEND_PHOTO = send_photo           # HL / LH chain + trend change as a chart picture
         conbox_alert.DELETE_MSG = del_main             # previous 30-min / 1h swing chart is deleted
     force = os.getenv("FORCE", "0") == "1"
+    if preopen_card and now.weekday() < 5 and dtime(9, 5) <= now.time() < dtime(9, 15):
+        # 09:10 run: pre-open cards only (open price is fixed at 09:08), then exit
+        state = load_state()
+        if preopen_card.due(state, now) and dhan_data and dhan_data.enabled():
+            try:
+                if options_alert:
+                    options_alert.load_contracts(now)
+            except Exception as e:
+                print(f"contract list error {e}")
+            name = conbox_alert.order_names(now)[0] if conbox_alert else "NIFTY"
+            try:
+                preopen_card.run(name, state, now, send, dhan_data, conbox_alert, eob_alert)
+            except Exception as e:
+                print(f"pre-open card error {e}")
+            save_state(state)
+        if not force:
+            print("pre-open run done, exit")
+            return 0
     if not force and (now.weekday() >= 5 or not (dtime(9, 15) <= now.time() <= dtime(15, 40))):
         print("outside market hours, exit")
         return 0
@@ -530,6 +553,13 @@ def main():
         print(f"{name}: data from {src}, last 5m candle {m5.index[-1]:%d %b %H:%M}")
         if src == "Dhan":
             dhan_m5[name] = m5
+            if preopen_card and preopen_card.due(state, now) == "late":
+                # backup: the 09:10 run missed the cards -> send them now with the 09:15 open
+                try:
+                    sent_any += preopen_card.run(name, state, now, send, dhan_data, conbox_alert, eob_alert,
+                                                 data=(m5, d1, h1))
+                except Exception as e:
+                    print(f"pre-open card error {e}")
         if conbox_alert:
             try:
                 sent_any += conbox_alert.run(name, m5, state, now, send, edit_msg)

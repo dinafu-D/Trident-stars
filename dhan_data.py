@@ -143,6 +143,15 @@ def _intraday(sec_id, interval, start, end):
     return _frame(j)
 
 
+def quote(name):
+    """Live index quote: (last price, {open, high, low, close}). Pre-open price is fixed at 09:08."""
+    sid = IDS[name]
+    j = _post("/marketfeed/ohlc", {"IDX_I": [int(sid)]})
+    d = ((j.get("data") or {}).get("IDX_I") or {}).get(str(sid)) or {}
+    ohlc = {k: float(v or 0) for k, v in (d.get("ohlc") or {}).items()}
+    return float(d.get("last_price") or 0), ohlc
+
+
 def fetch_option(seg, sec_id, now):
     """Last ~7 days of 5m candles of one option contract (NSE_FNO / BSE_FNO, OPTIDX):
     today for the con box / EOB, earlier days for the old box and the 1h MTF box."""

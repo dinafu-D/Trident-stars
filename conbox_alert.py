@@ -748,14 +748,97 @@ def _tc_message(name, ev):
             + "\n".join(_swing_rows(_tc_rows(ev))) + "</pre>")
 
 
+M5 = {}                # per index: closed 5m candles of this run (for the chain / trend change chart)
+
+
+def swing_time_png(title, rows, m5, tick):
+    """Chain / trend change chart on real 5m time: grey 5m close, orange EMA 6, blue swing line numbered
+    1, 2, 3 ... (same numbers as the table), valid 5m EOBs = shaded zone from the EOB candle + arrow on the swing.
+    None if it cannot be drawn (the caller then uses the plain swing chart)."""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception as e:
+        print("chart: matplotlib missing", e)
+        return None
+    if m5 is None or len(m5) < 10 or not rows:
+        return None
+    t2i = {_ms(x): i for i, x in enumerate(m5.index)}
+    if any(t not in t2i for t, _, _ in rows):
+        return None
+    i0 = max(0, t2i[rows[0][0]] - 3)
+    seg = m5.iloc[i0:]
+    ema = m5["Close"].ewm(span=EMA_LEN, adjust=False).mean().iloc[i0:]
+    xs = list(range(i0, len(m5)))
+    fig, ax = plt.subplots(figsize=(7, 3.6), dpi=150)
+    ax.plot(xs, seg["Close"], color="#B0BEC5", lw=0.9, label="5m close", zorder=1)
+    ax.plot(xs, ema, color="#FB8C00", lw=1.4, label=f"EMA {EMA_LEN}", zorder=2)
+    col = {"HH": "#2E7D32", "HL": "#2E7D32", "LH": "#C62828", "LL": "#C62828"}
+    sx = [t2i[t] for t, _, _ in rows]
+    ax.plot(sx, [v for _, v, _ in rows], color="#2962FF", lw=1.8, label="swings", zorder=3)
+    for n, (x, (t, v, tag)) in enumerate(zip(sx, rows)):
+        c = col.get(tag, "#555555")
+        high = tag in ("HH", "LH", "H")
+        ax.scatter(x, v, color=c, s=22, zorder=4)
+        ax.annotate(str(n + 1), (x, v), textcoords="offset points", xytext=(0, 7 if high else -14),
+                    ha="center", fontsize=9, color=c, fontweight="bold")
+    try:
+        import eob_alert
+        eo, _ = eob_alert.replay(m5.iloc[max(0, i0 - 150):], tick, tf_ms=TF_MIN * 60000)
+        for e in eo:
+            if e["invalid"] or e["swT"] not in t2i or t2i[e["swT"]] < i0:
+                continue
+            c = EOB_HEX[("bear" if e["bear"] else "bull", e["hp"], e["swp"])]
+            bx = max(t2i.get(e["boxT"], t2i[e["swT"]]), i0)
+            ax.add_patch(Rectangle((bx - 0.5, e["bot"]), len(m5) - bx, e["top"] - e["bot"],
+                                   color=c, alpha=0.2, lw=0, zorder=0))
+            ax.annotate("▼" if e["bear"] else "▲", (t2i[e["swT"]], e["lvl"]), textcoords="offset points",
+                        xytext=(0, 18 if e["bear"] else -30), ha="center", fontsize=11, color=c, zorder=5)
+    except Exception as e:
+        print("chart EOB error:", e)
+    step = max(1, len(xs) // 12)
+    ticks = xs[::step]
+    last_day = m5.index[-1].date()
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([m5.index[i].strftime("%H:%M") if m5.index[i].date() == last_day
+                        else m5.index[i].strftime("%d%b\n%H:%M") for i in ticks], rotation=45, fontsize=7)
+    for i in xs[1:]:                                       # dashed line where a new day starts
+        if m5.index[i].date() != m5.index[i - 1].date():
+            ax.axvline(i - 0.5, color="#555555", lw=1, ls="--")
+    ax.tick_params(axis="y", labelsize=7)
+    ax.grid(alpha=0.25)
+    ax.margins(y=0.22)
+    ax.set_title(title, fontsize=10, loc="left")
+    ax.legend(fontsize=7, loc="upper left", frameon=False)
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    return buf.getvalue()
+
+
 def send_chart(name, ev, txt, send):
     """HL / LH chain and trend change: picture + the table as its caption; text message if that fails."""
     if CHART_ON and SEND_PHOTO and ev["kind"] in ("HL", "LH", "TC"):
         if ev["kind"] == "TC":
             when = pd.Timestamp(ev["end"] - TF_MIN * 60000, unit="ms", tz=IST).strftime("%H:%M")
-            png = swing_png(f"{name} 5m · TREND {_tr_word(ev['frm'])} → {_tr_word(ev['to'])} · {when}", _tc_rows(ev))
+            title, rows = f"{name} 5m · TREND {_tr_word(ev['frm'])} → {_tr_word(ev['to'])} · {when}", _tc_rows(ev)
         else:
-            png = swing_png(_chain_title(name, ev, html=False), _chain_rows(ev))
+            title, rows = _chain_title(name, ev, html=False), _chain_rows(ev)
+        m5 = M5.get(name)
+        if m5 is not None:                                  # only candles up to the alert's candle
+            m5 = m5[[_ms(x) < ev["end"] for x in m5.index]]
+        png = None
+        try:
+            png = swing_time_png(title, rows, m5, TICK.get(name, 0.05))
+        except Exception as e:
+            print("time chart error:", e)
+        png = png or swing_png(title, rows)
         if png:
             try:
                 mid = SEND_PHOTO(png, txt[:1020])
@@ -1015,6 +1098,7 @@ def run(name, m5, state, now, send, edit=None):
             MTF.pop(name, None)
             HBOX.pop(name, None)
     events = replay(closed, TICK.get(name, 0.05))
+    M5[name] = closed
     if STATUS_ON:
         STATUS[name] = _status_block(name, now)
     cutoff = _ms(now) - WINDOW_MIN * 60000
